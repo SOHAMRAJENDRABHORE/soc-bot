@@ -23,9 +23,11 @@ The Analysis Bot processes endpoint data through:
    ├─ Config (disabled AV/EDR, AMSI bypass, firewall rules)
    └─ Software (hack tools, RATs, miners, unsigned drivers)
 
-3. SPECIALIZED ANALYSIS (3 sequential/concurrent LLM calls)
+3. SPECIALIZED ANALYSIS (5 sequential/concurrent steps)
    ├─ Malware Identification (family, variant, capabilities, IOCs)
    ├─ Process Tree Analysis (suspicious chains, injected/hollow procs)
+  ├─ Volatility Memory Forensics (memory image plugins for process/network/malfind evidence)
+  ├─ Ghidra-Assisted Reverse Engineering (candidate binaries + optional headless integration)
    └─ Attack Classification (attack type, threat actor, kill chain, dwell time)
 
 4. SYNTHESIS
@@ -34,6 +36,18 @@ The Analysis Bot processes endpoint data through:
 5. OUTPUT
    └─ Streamlit dashboard + REST API + JSON reports
 ```
+
+### Optional Ghidra Integration
+
+If you have Ghidra installed locally, set `GHIDRA_ENABLE=true` plus `GHIDRA_HOME` or `GHIDRA_HEADLESS` in `.env` to run real `analyzeHeadless` execution on local suspicious binaries collected during a scan.
+You can optionally force a target sample using `GHIDRA_SAMPLE_PATH` and tune runtime with `GHIDRA_TIMEOUT` and `GHIDRA_MAX_FILES`.
+
+### Optional Volatility Integration
+
+To add memory forensics, set `VOLATILITY_ENABLE=true`, configure `VOLATILITY_PATH`, and provide a local dump path via `VOLATILITY_MEMORY_DUMP`.
+Example:
+
+`VOLATILITY_PATH=python3 /opt/volatility3/vol.py`
 
 ## 🚀 Quick Start
 

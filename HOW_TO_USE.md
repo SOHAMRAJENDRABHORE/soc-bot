@@ -50,6 +50,8 @@ Runs:
 ✓ Malware identification
 ✓ Attack classification
 ✓ Process tree analysis
+✓ Volatility memory forensics (optional)
+✓ Ghidra-assisted reverse engineering guidance
 ✓ Synthesis & final verdict
 ```
 
@@ -61,8 +63,36 @@ Results appear in the **"📋 Analysis Report"** tab with:
 - **Malware Report**: Detected families, capabilities, IOCs
 - **Attack Report**: Attack type, threat actor profile, MITRE ATT&CK links
 - **Process Tree**: Suspicious chains, injected processes, process hierarchy
+- **Volatility**: Memory image plugin results (pslist/pstree/netscan/malfind equivalents)
+- **Ghidra**: Candidate binaries/scripts for reverse engineering plus optional headless integration guidance
 - **Domain Findings**: Per-domain analysis (processes, network, autostart, etc.)
 - **IOCs**: All indicators of compromise extracted
+
+### Optional Volatility Setup
+
+To enable Volatility memory forensics, add the following to `.env`:
+
+```bash
+VOLATILITY_ENABLE=true
+VOLATILITY_PATH=python3 /opt/volatility3/vol.py
+VOLATILITY_MEMORY_DUMP=/evidence/host.mem
+VOLATILITY_TIMEOUT=90
+```
+
+### Optional Ghidra Setup
+
+To enable Ghidra-assisted reverse engineering, add the following to `.env`:
+
+```bash
+GHIDRA_ENABLE=true
+GHIDRA_HOME=/opt/ghidra_11.2_PUBLIC
+# or set GHIDRA_HEADLESS=/opt/ghidra_11.2_PUBLIC/support/analyzeHeadless
+GHIDRA_SAMPLE_PATH=/evidence/suspicious.bin   # optional forced local sample
+GHIDRA_TIMEOUT=120
+GHIDRA_MAX_FILES=2
+```
+
+When enabled, the bot now executes `analyzeHeadless` on local candidate files and stores command output in the Ghidra report.
 
 ---
 

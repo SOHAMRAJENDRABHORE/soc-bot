@@ -23,6 +23,7 @@ pydantic>=2.5.0
 # Data & Serialization
 pyyaml>=6.0.0
 python-dotenv>=1.0.0
+volatility3>=2.7.0
 
 # Async & Concurrency
 asyncio-contextmanager>=1.0.0

@@ -11,7 +11,7 @@ from .analysis_bot import (
     ANALYSIS_DOMAINS,
     EndpointAnalysisReport, DomainFinding,
     analyse_domain, analyse_malware, analyse_attack,
-    analyse_process_tree, synthesise_report,
+    analyse_process_tree, analyse_ghidra, analyse_volatility, synthesise_report,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,6 +119,18 @@ async def scan_endpoint(config: dict,
         from .analysis_bot import ProcessTreeReport
         proc_r = ProcessTreeReport(summary="Failed", error=str(proc_r))
 
+    try:
+        ghidra_r = await analyse_ghidra(telemetry, mal_r, decision_bot_ctx)
+    except Exception as exc:
+        from .analysis_bot import GhidraReport
+        ghidra_r = GhidraReport(summary="Failed", error=str(exc))
+
+    try:
+        vol_r = await analyse_volatility(os_type, telemetry, decision_bot_ctx)
+    except Exception as exc:
+        from .analysis_bot import VolatilityReport
+        vol_r = VolatilityReport(summary="Failed", error=str(exc))
+
     # ── 5. Attack classification (needs malware results) ───────────────────
     await _prog("Classifying attack…", 75)
     try:
@@ -132,7 +144,7 @@ async def scan_endpoint(config: dict,
     report = await synthesise_report(
         host, os_type, scan_time,
         domain_reports, mal_r, att_r, proc_r,
-        decision_bot_ctx, telemetry,
+        ghidra_r, vol_r, decision_bot_ctx, telemetry,
     )
 
     await _prog("Scan complete", 100)

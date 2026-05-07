@@ -6,7 +6,7 @@ Each method returns a dict that gets merged into the EndpointSnapshot.
 """
 from __future__ import annotations
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING  
 if TYPE_CHECKING:
     from endpoint_agent.connector import EndpointConnector
 
@@ -55,6 +55,7 @@ class LinuxCollector:
             "dns_resolv":        self.dns_config(),
             "sudoers":           self.sudoers(),
             "setuid_check":      self.world_writable_dirs(),
+            "malware_signatures": self.malware_signatures(),
         }
 
     def os_info(self) -> dict:
@@ -207,3 +208,17 @@ class LinuxCollector:
 
     def world_writable_dirs(self) -> str:
         return _run(self.conn, "find / -xdev -type d -perm -0002 2>/dev/null | grep -v proc | head -20", timeout=30)
+
+    def malware_signatures(self) -> dict:
+        return {
+            "eicar_named_files": _run(
+                self.conn,
+                "find /tmp /var/tmp /dev/shm /home /root -type f \\( -iname '*eicar*' -o -iname 'eicar.com*' \\) 2>/dev/null | head -50",
+                timeout=30,
+            ),
+            "eicar_string_hits": _run(
+                self.conn,
+                "grep -R -I -n -F 'EICAR-STANDARD-ANTIVIRUS-TEST-FILE' /tmp /var/tmp /dev/shm /home /root 2>/dev/null | head -50",
+                timeout=30,
+            ),
+        }

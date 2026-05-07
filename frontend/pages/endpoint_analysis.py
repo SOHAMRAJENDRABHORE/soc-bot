@@ -61,6 +61,9 @@ def render_finding(f: dict):
     mt    = f.get("mitre_ttp","")
     mt_html = mitre_link(mt) if mt else ""
     ev    = f.get("evidence","—")
+    # Convert list to string if needed
+    if isinstance(ev, list):
+        ev = ", ".join(str(e) for e in ev)
     # wrap long evidence
     ev_disp = textwrap.shorten(ev, width=400, placeholder="…")
     st.markdown(f"""
@@ -191,6 +194,103 @@ def render_process_tree(pt_report: dict):
         st.markdown("**🌳 Process Tree** (suspicious nodes highlighted)")
         for node in tree:
             render_process_node(node, 0)
+
+
+def render_ghidra_report(gr: dict):
+    if not gr:
+        st.info("No suspicious binaries were identified in this scan.")
+        st.caption("Ghidra only appears when the scan finds candidate binaries, DLLs, scripts, or dropped files worth reverse engineering.")
+        st.markdown("**What to do next**")
+        st.markdown("- Run the scan against a suspicious sample or endpoint with dropped binaries")
+        st.markdown("- Check the Malware, Files, and Process Tree tabs for candidate paths")
+        st.markdown("- If Ghidra is installed locally, set GHIDRA_ENABLE=true in .env")
+        return
+
+    enabled = gr.get("enabled", False)
+    configured = gr.get("configured", False)
+    color = "#38a169" if enabled else ("#dd6b20" if configured else "#718096")
+
+    st.markdown(f"""
+    <div style="background:{color}11;border:1px solid {color}44;border-radius:8px;padding:14px 16px;margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
+            <div>
+                <div style="font-size:11px;color:{color};letter-spacing:3px;margin-bottom:4px">GHIDRA-ASSISTED REVERSE ENGINEERING</div>
+                <div style="color:#e2e8f0;font-size:14px;font-weight:700">{gr.get('summary','')}</div>
+            </div>
+            <div style="color:{color};font-size:12px;font-weight:700">{'ENABLED' if enabled else ('CONFIGURED' if configured else 'DISABLED')}</div>
+        </div>
+    </div>""", unsafe_allow_html=True)
+
+    if gr.get("candidate_files"):
+        st.markdown("**Candidate binaries / scripts**")
+        for path in gr.get("candidate_files", [])[:12]:
+            st.markdown(f'<div style="font-family:monospace;font-size:12px;color:#cbd5e0;background:#0d0d1a;padding:6px 10px;border-radius:4px;margin:4px 0;border-left:3px solid {color}">{path}</div>', unsafe_allow_html=True)
+    else:
+        st.info("No reverse-engineering candidates were extracted from this scan.")
+        st.caption("Try scanning an endpoint with suspicious executables, dropped DLLs, or scripts in Temp/AppData/home directories.")
+
+    if gr.get("analyzed_files"):
+        st.markdown("**Triage notes**")
+        for item in gr.get("analyzed_files", [])[:8]:
+            indicators = ", ".join(item.get("indicators", [])) or "manual review suggested"
+            st.markdown(f'<div style="background:#0d0d1a;border:1px solid #1a1a2e;border-radius:6px;padding:8px 10px;margin:4px 0;color:#a0aec0"><strong style="color:#63b3ed">{item.get("path", "?")}</strong><br><span style="font-size:12px">{indicators}</span></div>', unsafe_allow_html=True)
+
+    if gr.get("recommendations"):
+        st.markdown("**Recommendations**")
+        for rec in gr.get("recommendations", [])[:6]:
+            st.markdown(f'<div style="background:#050f05;border:1px solid #38a16944;border-radius:6px;padding:10px 14px;margin:4px 0;color:#a0aec0">▶ {rec}</div>', unsafe_allow_html=True)
+
+    if gr.get("error"):
+        st.warning(f"⚠ {gr['error']}")
+
+
+def render_volatility_report(vr: dict):
+    if not vr:
+        st.info("No Volatility data available in this scan.")
+        st.caption("Enable Volatility and provide a memory image path to run memory forensics plugins.")
+        return
+
+    enabled = vr.get("enabled", False)
+    configured = vr.get("configured", False)
+    color = "#38a169" if enabled and configured else ("#dd6b20" if enabled else "#718096")
+
+    st.markdown(f"""
+    <div style="background:{color}11;border:1px solid {color}44;border-radius:8px;padding:14px 16px;margin-bottom:12px">
+      <div style="display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center">
+        <div>
+          <div style="font-size:11px;color:{color};letter-spacing:3px;margin-bottom:4px">VOLATILITY MEMORY FORENSICS</div>
+          <div style="color:#e2e8f0;font-size:14px;font-weight:700">{vr.get('summary','')}</div>
+        </div>
+        <div style="color:{color};font-size:12px;font-weight:700">{'READY' if configured else ('ENABLED' if enabled else 'DISABLED')}</div>
+      </div>
+    </div>""", unsafe_allow_html=True)
+
+    if vr.get("memory_dump_path"):
+        st.markdown("**Memory image path**")
+        st.markdown(f'<div style="font-family:monospace;font-size:12px;color:#cbd5e0;background:#0d0d1a;padding:6px 10px;border-radius:4px;margin:4px 0;border-left:3px solid {color}">{vr.get("memory_dump_path")}</div>', unsafe_allow_html=True)
+
+    if vr.get("candidate_dumps"):
+        st.markdown("**Detected memory dump candidates**")
+        for path in vr.get("candidate_dumps", [])[:8]:
+            st.markdown(f'<div style="font-family:monospace;font-size:11px;color:#a0aec0;background:#0d0d1a;padding:4px 8px;border-radius:3px;margin:2px 0">{path}</div>', unsafe_allow_html=True)
+
+    results = vr.get("plugin_results", [])
+    if results:
+        st.markdown("**Plugin execution results**")
+        for result in results[:8]:
+            plugin = result.get("plugin", "?")
+            success = result.get("success", False)
+            output = str(result.get("output", ""))
+            badge = "#38a169" if success else "#e53e3e"
+            st.markdown(f'<div style="background:#0d0d1a;border:1px solid #1a1a2e;border-radius:6px;padding:8px 10px;margin:4px 0;color:#a0aec0"><span style="color:{badge};font-weight:700">{plugin}</span> · {"success" if success else "failed"}<br><span style="font-family:monospace;font-size:11px;white-space:pre-wrap">{output[:500]}</span></div>', unsafe_allow_html=True)
+
+    if vr.get("recommendations"):
+        st.markdown("**Recommendations**")
+        for rec in vr.get("recommendations", [])[:6]:
+            st.markdown(f'<div style="background:#050f05;border:1px solid #38a16944;border-radius:6px;padding:10px 14px;margin:4px 0;color:#a0aec0">▶ {rec}</div>', unsafe_allow_html=True)
+
+    if vr.get("error"):
+        st.warning(f"⚠ {vr['error']}")
 
 
 # ── Malware panel ─────────────────────────────────────────────────────────────
@@ -353,6 +453,8 @@ def render_report(report: dict):
     mr        = report.get("malware_report",{})
     ar        = report.get("attack_report",{})
     ptr       = report.get("process_tree_report",{})
+    gr        = report.get("ghidra_report",{})
+    vr        = report.get("volatility_report",{})
     domain_rs = report.get("domain_reports",[])
 
     # Decision bot context banner
@@ -414,7 +516,7 @@ def render_report(report: dict):
     st.divider()
 
     # Tabs for specialised reports
-    t1,t2,t3,t4,t5 = st.tabs(["🦠 Malware","⚔ Attack","🌳 Process Tree","🔍 Domain Findings","🛡 IOCs & Remediation"])
+    t1,t2,t3,t4,t5,t6,t7 = st.tabs(["🦠 Malware","⚔ Attack","🌳 Process Tree","🧠 Volatility","🧬 Ghidra","🔍 Domain Findings","🛡 IOCs & Remediation"])
 
     with t1:
         st.markdown("### Malware Identification")
@@ -429,6 +531,14 @@ def render_report(report: dict):
         render_process_tree(ptr)
 
     with t4:
+        st.markdown("### Volatility Memory Forensics")
+        render_volatility_report(vr)
+
+    with t5:
+        st.markdown("### Ghidra-Assisted Reverse Engineering")
+        render_ghidra_report(gr)
+
+    with t6:
         st.markdown("### Domain Findings")
         # Domain risk overview
         cols = st.columns(4)
@@ -463,7 +573,7 @@ def render_report(report: dict):
                 if not fnds: st.success("No suspicious findings.")
                 if dr.get("error"): st.warning(f"⚠ {dr['error']}")
 
-    with t5:
+    with t7:
         st.markdown("### IOCs & Remediation")
         iocs = report.get("iocs_found",{})
         all_iocs = {**iocs}
