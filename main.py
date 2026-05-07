@@ -183,6 +183,25 @@ async def scan_endpoint_bg(
                 "hollow_processes": report.process_tree_report.hollow_processes,
                 "summary": report.process_tree_report.summary,
             },
+            "ghidra_report": {
+                "enabled": report.ghidra_report.enabled,
+                "configured": report.ghidra_report.configured,
+                "candidate_files": report.ghidra_report.candidate_files,
+                "analyzed_files": report.ghidra_report.analyzed_files,
+                "summary": report.ghidra_report.summary,
+                "recommendations": report.ghidra_report.recommendations,
+                "error": report.ghidra_report.error,
+            },
+            "volatility_report": {
+                "enabled": report.volatility_report.enabled,
+                "configured": report.volatility_report.configured,
+                "memory_dump_path": report.volatility_report.memory_dump_path,
+                "candidate_dumps": report.volatility_report.candidate_dumps,
+                "plugin_results": report.volatility_report.plugin_results,
+                "summary": report.volatility_report.summary,
+                "recommendations": report.volatility_report.recommendations,
+                "error": report.volatility_report.error,
+            },
         }
 
         tracker.result = result_dict

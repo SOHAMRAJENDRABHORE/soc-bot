@@ -19,10 +19,14 @@ from __future__ import annotations
 from dotenv import load_dotenv
 load_dotenv()  # Load environment variables from .env before anything else
 
+import asyncio
 import json
 import logging
 import os
 import re
+import shlex
+import shutil
+import subprocess
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -32,6 +36,16 @@ AZURE_KEY        = os.getenv("AZURE_OPENAI_KEY", "")
 AZURE_ENDPOINT   = os.getenv("AZURE_OPENAI_ENDPOINT", "").rstrip("/")
 AZURE_DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4o-mini")
 AZURE_API_VER    = os.getenv("AZURE_OPENAI_API_VERSION", "2024-02-01")
+GHIDRA_ENABLE    = os.getenv("GHIDRA_ENABLE", "false").lower() == "true"
+GHIDRA_HOME      = os.getenv("GHIDRA_HOME", "").strip()
+GHIDRA_HEADLESS  = os.getenv("GHIDRA_HEADLESS", "").strip()
+GHIDRA_SAMPLE_PATH = os.getenv("GHIDRA_SAMPLE_PATH", "").strip()
+GHIDRA_TIMEOUT   = int(os.getenv("GHIDRA_TIMEOUT", "120"))
+GHIDRA_MAX_FILES = int(os.getenv("GHIDRA_MAX_FILES", "2"))
+VOLATILITY_ENABLE = os.getenv("VOLATILITY_ENABLE", "false").lower() == "true"
+VOLATILITY_PATH   = os.getenv("VOLATILITY_PATH", "").strip()
+VOLATILITY_MEMORY_DUMP = os.getenv("VOLATILITY_MEMORY_DUMP", "").strip()
+VOLATILITY_TIMEOUT = int(os.getenv("VOLATILITY_TIMEOUT", "90"))
 
 # ── Domain analysis config ─────────────────────────────────────────────────────
 ANALYSIS_DOMAINS = [
@@ -230,6 +244,29 @@ class ProcessTreeReport:
 
 
 @dataclass
+class GhidraReport:
+    enabled:            bool             = False
+    configured:         bool             = False
+    candidate_files:    list[str]        = field(default_factory=list)
+    analyzed_files:     list[dict]       = field(default_factory=list)
+    summary:            str              = ""
+    recommendations:    list[str]        = field(default_factory=list)
+    error:              Optional[str]    = None
+
+
+@dataclass
+class VolatilityReport:
+    enabled:             bool            = False
+    configured:          bool            = False
+    memory_dump_path:    str             = ""
+    candidate_dumps:     list[str]       = field(default_factory=list)
+    plugin_results:      list[dict]      = field(default_factory=list)
+    summary:             str             = ""
+    recommendations:     list[str]       = field(default_factory=list)
+    error:               Optional[str]   = None
+
+
+@dataclass
 class EndpointAnalysisReport:
     host:                  str
     os_type:               str
@@ -250,6 +287,8 @@ class EndpointAnalysisReport:
     malware_report:        MalwareReport        = field(default_factory=MalwareReport)
     attack_report:         AttackReport         = field(default_factory=AttackReport)
     process_tree_report:   ProcessTreeReport    = field(default_factory=ProcessTreeReport)
+    ghidra_report:         GhidraReport         = field(default_factory=GhidraReport)
+    volatility_report:     VolatilityReport     = field(default_factory=VolatilityReport)
     decision_bot_context:  dict                 = field(default_factory=dict)
     raw_telemetry:         dict                 = field(default_factory=dict)
     error:                 Optional[str]        = None
@@ -362,6 +401,328 @@ def _extract_process_data(telemetry: dict) -> str:
     return _truncate("\n\n".join(parts), max_chars=7000) if parts else ""
 
 
+def _extract_candidate_binaries(telemetry: dict) -> list[str]:
+    """Extract suspicious file paths that are good candidates for reverse engineering."""
+    candidates: list[str] = []
+    seen = set()
+
+    path_pattern = re.compile(
+        r"(?:[A-Za-z]:\\(?:[^\r\n\t<>|\"]+\\)*[^\r\n\t<>|\"]+\.(?:exe|dll|sys|scr|com|bat|cmd|ps1|vbs|hta|js|jar|msi|ocx|drv))"
+        r"|(?:/(?:[^\s\"']+/)*[^\s\"']+\.(?:elf|so|bin|sh|py|pl|jar|run|apk|dylib|bundle))",
+        re.IGNORECASE,
+    )
+
+    def add_from_text(text: str):
+        for match in path_pattern.findall(text or ""):
+            candidate = match.strip().strip('"\'`[],')
+            if candidate and candidate not in seen:
+                seen.add(candidate)
+                candidates.append(candidate)
+
+    for key in ["suspicious_files", "recent_files", "malware_signatures", "processes"]:
+        val = telemetry.get(key)
+        if isinstance(val, dict):
+            for item in val.values():
+                if isinstance(item, str):
+                    add_from_text(item)
+        elif isinstance(val, str):
+            add_from_text(val)
+
+    if GHIDRA_SAMPLE_PATH:
+        sample = GHIDRA_SAMPLE_PATH.strip().strip('"\'`[],')
+        if sample and sample not in seen:
+            candidates.insert(0, sample)
+            seen.add(sample)
+
+    return candidates[:25]
+
+
+def _ghidra_headless_path() -> str:
+    if GHIDRA_HEADLESS:
+        return GHIDRA_HEADLESS
+    if GHIDRA_HOME:
+        return os.path.join(GHIDRA_HOME, "support", "analyzeHeadless")
+    return ""
+
+
+def _ghidra_executable() -> str:
+    path = _ghidra_headless_path().strip()
+    if path:
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+        resolved = shutil.which(path)
+        return resolved or ""
+    return shutil.which("analyzeHeadless") or ""
+
+
+async def _run_ghidra_headless(executable: str, sample_path: str) -> tuple[bool, str]:
+    project_dir = "/tmp"
+    project_name = f"analysis_bot_{abs(hash(sample_path)) % 1000000}"
+    cmd = [
+        executable,
+        project_dir,
+        project_name,
+        "-import",
+        sample_path,
+        "-overwrite",
+        "-deleteProject",
+    ]
+
+    def _run():
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(GHIDRA_TIMEOUT, 30),
+            check=False,
+        )
+
+    proc = await asyncio.to_thread(_run)
+    output = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, output[:1500] or "Ghidra analyzeHeadless failed"
+    return True, output[:1800]
+
+
+def _extract_memory_dump_candidates(telemetry: dict) -> list[str]:
+    candidates: list[str] = []
+    seen = set()
+    pattern = re.compile(
+        r"(?:[A-Za-z]:\\(?:[^\r\n\t<>|\"]+\\)*[^\r\n\t<>|\"]+\.(?:raw|dmp|dump|mem|vmem|lime))"
+        r"|(?:/(?:[^\s\"']+/)*[^\s\"']+\.(?:raw|dmp|dump|mem|vmem|lime))",
+        re.IGNORECASE,
+    )
+
+    def add_path(path: str):
+        cleaned = path.strip().strip('"\'`[],')
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for key in ["suspicious_files", "recent_files", "processes", "bash_history", "powershell_log"]:
+        value = telemetry.get(key)
+        texts = []
+        if isinstance(value, dict):
+            texts.extend(str(v) for v in value.values() if isinstance(v, str))
+        elif isinstance(value, str):
+            texts.append(value)
+        for text in texts:
+            for match in pattern.findall(text):
+                add_path(match)
+
+    if VOLATILITY_MEMORY_DUMP:
+        add_path(VOLATILITY_MEMORY_DUMP)
+
+    return candidates[:12]
+
+
+def _volatility_command() -> list[str]:
+    if VOLATILITY_PATH:
+        return shlex.split(VOLATILITY_PATH)
+    return ["vol"]
+
+
+async def _run_volatility_plugin(base_cmd: list[str], memory_dump: str, plugin: str) -> tuple[bool, str]:
+    cmd = [*base_cmd, "-f", memory_dump, plugin]
+
+    def _run():
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=max(VOLATILITY_TIMEOUT, 20),
+            check=False,
+        )
+
+    proc = await asyncio.to_thread(_run)
+    output = (proc.stdout or proc.stderr or "").strip()
+    if proc.returncode != 0:
+        return False, output[:1200] or "Plugin failed"
+    return True, output[:1800]
+
+
+async def analyse_ghidra(telemetry: dict,
+                         malware_report: MalwareReport | None,
+                         decision_bot_ctx: dict = {}) -> GhidraReport:
+    """Run Ghidra-assisted reverse engineering on local suspicious binaries when possible."""
+    malware_report = malware_report or MalwareReport()
+    candidates = _extract_candidate_binaries(telemetry)
+    executable = _ghidra_executable()
+    configured = GHIDRA_ENABLE and bool(executable)
+
+    if not candidates:
+        return GhidraReport(
+            enabled=False,
+            configured=configured,
+            summary="No suspicious binaries were identified in telemetry for Ghidra-assisted reverse engineering.",
+            recommendations=[
+                "Collect suspicious executables, DLLs, or scripts from the endpoint before enabling Ghidra analysis.",
+            ],
+        )
+
+    analyzed_files: list[dict] = []
+    recommendations = [
+        "Open the highest-risk candidate in Ghidra and review imported strings, entry points, and suspicious functions.",
+        "Correlate any hard-coded URLs, mutexes, or file paths with the Analysis Bot IOC list.",
+    ]
+
+    if malware_report.malware_families:
+        family_names = [str(f.get("name", "")) for f in malware_report.malware_families if isinstance(f, dict) and f.get("name")]
+        if family_names:
+            recommendations.append(f"Prioritize samples related to: {', '.join(family_names[:4])}.")
+
+    executable_local_candidates = [path for path in candidates if os.path.isfile(path)]
+    execute_count = 0
+    success_count = 0
+
+    if GHIDRA_ENABLE and not executable:
+        recommendations.insert(0, "GHIDRA_ENABLE=true but analyzeHeadless was not found. Set GHIDRA_HOME or GHIDRA_HEADLESS correctly.")
+
+    for path in candidates[:8]:
+        lower = path.lower()
+        indicators = []
+        if any(marker in lower for marker in ["\\temp\\", "/tmp/", "/var/tmp/", "/dev/shm/", "appdata", "downloads"]):
+            indicators.append("suspicious drop location")
+        if re.search(r"\.(pdf|docx|xlsx|jpg|png)\.(exe|bat|cmd|ps1|vbs|hta)$", lower):
+            indicators.append("double-extension masquerading")
+        if any(lower.endswith(ext) for ext in [".exe", ".dll", ".sys", ".so", ".elf", ".bin", ".jar", ".ps1", ".vbs", ".hta"]):
+            indicators.append("binary/script candidate")
+        if not indicators:
+            indicators.append("candidate for manual RE triage")
+
+        run_payload = {
+            "executed": False,
+            "execution_success": None,
+            "execution_output": "",
+        }
+        if configured and os.path.isfile(path) and execute_count < max(GHIDRA_MAX_FILES, 1):
+            execute_count += 1
+            ok, output = await _run_ghidra_headless(executable, path)
+            if ok:
+                success_count += 1
+            run_payload = {
+                "executed": True,
+                "execution_success": ok,
+                "execution_output": output,
+            }
+
+        analyzed_files.append({
+            "path": path,
+            "indicators": indicators,
+            "ghidra_ready": configured,
+            "exists_local": os.path.isfile(path),
+            **run_payload,
+        })
+
+    summary = (
+        f"Identified {len(candidates)} reverse-engineering candidate(s). "
+        f"Ghidra headless support is {'configured' if configured else 'not configured'} on this host."
+    )
+    if configured:
+        summary += (
+            f" Executed analyzeHeadless on {execute_count} local candidate(s); "
+            f"{success_count} succeeded."
+        )
+    elif executable_local_candidates:
+        recommendations.insert(0, "Local candidate files are present; enable GHIDRA_ENABLE=true to execute analyzeHeadless.")
+
+    if not configured:
+        recommendations.insert(0, "Set GHIDRA_ENABLE=true and GHIDRA_HOME or GHIDRA_HEADLESS to enable headless Ghidra integration.")
+
+    return GhidraReport(
+        enabled=configured,
+        configured=configured,
+        candidate_files=candidates,
+        analyzed_files=analyzed_files,
+        summary=summary,
+        recommendations=recommendations,
+        error=None,
+    )
+
+
+async def analyse_volatility(os_type: str,
+                             telemetry: dict,
+                             decision_bot_ctx: dict = {}) -> VolatilityReport:
+    candidates = _extract_memory_dump_candidates(telemetry)
+    base_cmd = _volatility_command()
+    configured = VOLATILITY_ENABLE and bool(base_cmd)
+
+    recommendations = [
+        "Capture a full memory image before containment when active compromise is suspected.",
+        "Correlate suspicious process names and network sockets with Process Tree and IOC findings.",
+    ]
+
+    memory_dump = VOLATILITY_MEMORY_DUMP or (candidates[0] if candidates else "")
+    if not configured:
+        recommendations.insert(0, "Set VOLATILITY_ENABLE=true and VOLATILITY_PATH (e.g. 'vol' or 'python3 /path/to/vol.py').")
+        return VolatilityReport(
+            enabled=False,
+            configured=False,
+            memory_dump_path=memory_dump,
+            candidate_dumps=candidates,
+            summary="Volatility integration is disabled.",
+            recommendations=recommendations,
+        )
+
+    if not memory_dump:
+        recommendations.insert(0, "Provide VOLATILITY_MEMORY_DUMP with a local memory image path (e.g. /evidence/host.mem).")
+        return VolatilityReport(
+            enabled=True,
+            configured=True,
+            candidate_dumps=candidates,
+            summary="Volatility is enabled, but no memory dump path is available.",
+            recommendations=recommendations,
+        )
+
+    if not os.path.exists(memory_dump):
+        return VolatilityReport(
+            enabled=True,
+            configured=True,
+            memory_dump_path=memory_dump,
+            candidate_dumps=candidates,
+            summary="Volatility is enabled, but the configured memory dump path does not exist on the analysis host.",
+            recommendations=[
+                "Verify VOLATILITY_MEMORY_DUMP points to a readable memory image file.",
+                "Mount or copy the dump onto this host before re-running the scan.",
+            ],
+        )
+
+    plugin_candidates = [
+        "windows.pslist" if os_type == "windows" else "linux.pslist",
+        "windows.pstree" if os_type == "windows" else "linux.pstree",
+        "windows.netscan" if os_type == "windows" else "linux.lsof",
+        "windows.malfind" if os_type == "windows" else "linux.check_creds",
+    ]
+
+    plugin_results = []
+    for plugin in plugin_candidates:
+        ok, output = await _run_volatility_plugin(base_cmd, memory_dump, plugin)
+        plugin_results.append({
+            "plugin": plugin,
+            "success": ok,
+            "output": output,
+        })
+
+    success_count = len([result for result in plugin_results if result.get("success")])
+    summary = (
+        f"Executed {len(plugin_results)} Volatility plugin(s) on memory image '{memory_dump}'. "
+        f"{success_count} plugin(s) succeeded."
+    )
+
+    if success_count == 0:
+        recommendations.insert(0, "Check Volatility version/plugins and confirm dump/OS compatibility.")
+
+    return VolatilityReport(
+        enabled=True,
+        configured=True,
+        memory_dump_path=memory_dump,
+        candidate_dumps=candidates,
+        plugin_results=plugin_results,
+        summary=summary,
+        recommendations=recommendations,
+    )
+
+
 def _build_malware_input(domain_reports: list[DomainFinding],
                           telemetry: dict,
                           decision_bot_ctx: dict) -> str:
@@ -373,7 +734,8 @@ def _build_malware_input(domain_reports: list[DomainFinding],
 
     # High-value telemetry for malware detection
     for key in ["processes", "suspicious_files", "recent_files", "autostart",
-                "bash_history", "powershell_log", "loaded_modules", "services"]:
+                "bash_history", "powershell_log", "loaded_modules", "services",
+                "malware_signatures"]:
         val = telemetry.get(key, "")
         if isinstance(val, dict):
             flat = "\n".join(str(v) for v in val.values() if v)[:1500]
@@ -388,6 +750,80 @@ def _build_malware_input(domain_reports: list[DomainFinding],
                 parts.append(f"[FINDING:{dr.domain}] {f.get('title')}: {f.get('evidence','')[:200]}")
 
     return _truncate("\n\n".join(parts), max_chars=7000)
+
+
+def _extract_eicar_evidence(telemetry: dict) -> list[str]:
+    marker = "EICAR-STANDARD-ANTIVIRUS-TEST-FILE"
+    evidence: list[str] = []
+
+    signature_block = telemetry.get("malware_signatures", {})
+    if isinstance(signature_block, dict):
+        for section, value in signature_block.items():
+            if not isinstance(value, str):
+                continue
+            text = value.strip()
+            if not text or text.startswith("[ERROR:"):
+                continue
+            if marker in text or "eicar" in text.lower():
+                snippet = "\n".join(text.splitlines()[:5])
+                evidence.append(f"malware_signatures.{section}: {snippet}")
+
+    suspicious_files = telemetry.get("suspicious_files", {})
+    if isinstance(suspicious_files, dict):
+        for section, value in suspicious_files.items():
+            if not isinstance(value, str):
+                continue
+            text = value.strip()
+            if text and "eicar" in text.lower():
+                snippet = "\n".join(text.splitlines()[:2])
+                evidence.append(f"suspicious_files.{section}: {snippet}")
+
+    deduplicated = []
+    seen = set()
+    for item in evidence:
+        if item in seen:
+            continue
+        seen.add(item)
+        deduplicated.append(item)
+    return deduplicated[:8]
+
+
+def _apply_eicar_override(report: MalwareReport, eicar_evidence: list[str]) -> MalwareReport:
+    if not eicar_evidence:
+        return report
+
+    report.malware_detected = True
+    eicar_present = any(
+        isinstance(family, dict)
+        and "eicar" in str(family.get("name", "")).lower()
+        for family in report.malware_families
+    )
+    if not eicar_present:
+        report.malware_families.insert(0, {
+            "name": "EICAR-Test-File",
+            "confidence": 100,
+            "variant": None,
+            "type": "Tool",
+            "evidence": eicar_evidence,
+            "capabilities": ["Antivirus test signature trigger"],
+            "iocs": {
+                "files": [],
+                "registry": [],
+                "network": [],
+                "mutexes": [],
+                "hashes": [],
+            },
+        })
+
+    if "eicar-test-file" not in [tool.lower() for tool in report.tools_identified]:
+        report.tools_identified.append("EICAR-Test-File")
+
+    if report.summary:
+        report.summary = f"{report.summary} Deterministic signature matched EICAR test string."
+    else:
+        report.summary = "Deterministic signature matched EICAR test string in endpoint telemetry."
+
+    return report
 
 
 def _build_attack_input(domain_reports: list[DomainFinding],
@@ -445,13 +881,16 @@ async def analyse_domain(domain: str, hint: str, telemetry: dict,
 async def analyse_malware(domain_reports: list[DomainFinding],
                            telemetry: dict,
                            decision_bot_ctx: dict = {}) -> MalwareReport:
+    eicar_evidence = _extract_eicar_evidence(telemetry)
     evidence = _build_malware_input(domain_reports, telemetry, decision_bot_ctx)
-    if not evidence:
+    if not evidence and not eicar_evidence:
         return MalwareReport(summary="No evidence available for malware analysis.")
+
+    report: MalwareReport
     try:
         raw    = await _call_azure(_MALWARE_SYSTEM, evidence, max_tokens=1400)
         parsed = json.loads(raw)
-        return MalwareReport(
+        report = MalwareReport(
             malware_detected=bool(parsed.get("malware_detected", False)),
             malware_families=parsed.get("malware_families", []),
             tools_identified=parsed.get("tools_identified", []),
@@ -461,7 +900,9 @@ async def analyse_malware(domain_reports: list[DomainFinding],
         )
     except Exception as exc:
         logger.error("Malware analysis failed: %s", exc)
-        return MalwareReport(summary="Malware analysis failed", error=str(exc))
+        report = MalwareReport(summary="Malware analysis failed", error=str(exc))
+
+    return _apply_eicar_override(report, eicar_evidence)
 
 
 async def analyse_attack(domain_reports: list[DomainFinding],
@@ -520,6 +961,8 @@ async def synthesise_report(host: str, os_type: str, scan_time: str,
                              malware_report: MalwareReport,
                              attack_report: AttackReport,
                              process_tree_report: ProcessTreeReport,
+                             ghidra_report: GhidraReport,
+                             volatility_report: VolatilityReport,
                              decision_bot_ctx: dict,
                              telemetry: dict) -> EndpointAnalysisReport:
     report = EndpointAnalysisReport(
@@ -528,6 +971,8 @@ async def synthesise_report(host: str, os_type: str, scan_time: str,
         malware_report=malware_report,
         attack_report=attack_report,
         process_tree_report=process_tree_report,
+        ghidra_report=ghidra_report,
+        volatility_report=volatility_report,
         decision_bot_context=decision_bot_ctx,
         raw_telemetry=telemetry,
     )
@@ -556,6 +1001,17 @@ async def synthesise_report(host: str, os_type: str, scan_time: str,
         for ch in process_tree_report.suspicious_chains[:4]:
             parts.append(f"  [{ch.get('severity')}] {ch.get('chain')}: {ch.get('explanation','')[:150]}")
 
+    if ghidra_report and ghidra_report.candidate_files:
+        parts.append("GHIDRA CANDIDATES:")
+        for item in ghidra_report.analyzed_files[:5]:
+            parts.append(f"  {item.get('path')} — {', '.join(item.get('indicators', []))}")
+
+    if volatility_report and volatility_report.memory_dump_path:
+        parts.append(f"VOLATILITY MEMORY IMAGE: {volatility_report.memory_dump_path}")
+        successful_plugins = [p.get("plugin") for p in volatility_report.plugin_results if p.get("success")]
+        if successful_plugins:
+            parts.append(f"VOLATILITY SUCCESSFUL PLUGINS: {', '.join(successful_plugins[:6])}")
+
     for dr in domain_reports:
         parts.append(f"\nDOMAIN {dr.domain.upper()} — {dr.risk_level}: {dr.summary}")
         for f in [x for x in dr.findings if x.get("severity") in ("CRITICAL","HIGH")][:3]:
@@ -578,6 +1034,19 @@ async def synthesise_report(host: str, os_type: str, scan_time: str,
         report.iocs_found            = parsed.get("iocs_found", {})
         report.recommended_verdict   = parsed.get("recommended_verdict", "INVESTIGATE")
         report.remediation_steps     = parsed.get("remediation_steps", [])
+
+        eicar_detected = any(
+            isinstance(malware, dict)
+            and "eicar" in str(malware.get("name", "")).lower()
+            for malware in malware_report.malware_families
+        )
+        if eicar_detected:
+            if report.overall_risk in ("CLEAN", "LOW", "UNKNOWN"):
+                report.overall_risk = "MEDIUM"
+            if report.recommended_verdict == "CLEAN":
+                report.recommended_verdict = "INVESTIGATE"
+            if not any("eicar" in finding.lower() for finding in report.key_findings):
+                report.key_findings.append("EICAR test malware signature detected on endpoint")
     except Exception as exc:
         logger.error("Synthesis failed: %s", exc)
         risks  = {"CRITICAL":4,"HIGH":3,"MEDIUM":2,"LOW":1,"CLEAN":0,"UNKNOWN":0}
@@ -585,6 +1054,16 @@ async def synthesise_report(host: str, os_type: str, scan_time: str,
         report.overall_risk      = mr.risk_level if mr else "UNKNOWN"
         report.executive_summary = f"Synthesis failed: {exc}"
         report.key_findings      = [f"{d.domain}: {d.summary}" for d in domain_reports if d.risk_level not in ("CLEAN","UNKNOWN")]
+
+        eicar_detected = any(
+            isinstance(malware, dict)
+            and "eicar" in str(malware.get("name", "")).lower()
+            for malware in malware_report.malware_families
+        )
+        if eicar_detected and report.overall_risk in ("UNKNOWN", "CLEAN", "LOW"):
+            report.overall_risk = "MEDIUM"
+            report.key_findings.append("EICAR test malware signature detected on endpoint")
+            report.recommended_verdict = "INVESTIGATE"
         report.error             = str(exc)
 
     return report
